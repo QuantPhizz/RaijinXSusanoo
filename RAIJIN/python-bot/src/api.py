@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 from loguru import logger
 from src.config import settings
+import hmac
 import sys
 
 # Configure loguru
@@ -38,13 +39,21 @@ async def health():
     }
 
 
+def _require_internal_secret(request: Request) -> None:
+    expected = settings.INTERNAL_SECRET or ""
+    if not expected:
+        logger.error("INTERNAL_SECRET is not configured — failing closed")
+        raise HTTPException(status_code=500, detail="Server auth not configured")
+    secret = request.headers.get("X-Internal-Secret", "")
+    if not hmac.compare_digest(secret, expected):
+        host = request.client.host if request.client else "unknown"
+        logger.warning(f"Unauthorized request from {host}")
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @app.post("/signal")
 async def receive_signal(signal: Signal, request: Request):
-    # Validate internal secret
-    secret = request.headers.get("X-Internal-Secret", "")
-    if secret != settings.INTERNAL_SECRET:
-        logger.warning(f"Unauthorized signal attempt from {request.client.host}")
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    _require_internal_secret(request)
 
     logger.info(f"SIGNAL RECEIVED | {signal.action.upper()} {signal.ticker} @ {signal.price} | strategy={signal.strategy} | regime={signal.regime}")
     logger.debug(f"Full signal payload: {signal.model_dump()}")
@@ -81,9 +90,7 @@ async def receive_signal(signal: Signal, request: Request):
 
 @app.post("/halt")
 async def halt(request: Request):
-    secret = request.headers.get("X-Internal-Secret", "")
-    if secret != settings.INTERNAL_SECRET:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    _require_internal_secret(request)
 
     logger.warning("HALT COMMAND RECEIVED — killing all activity")
     # Future: cancel all open orders, close positions

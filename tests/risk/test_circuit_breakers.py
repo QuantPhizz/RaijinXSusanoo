@@ -101,3 +101,38 @@ def test_daily_dd_uses_new_york_session_date():
 def test_daily_dd_fires_at_two_percent_loss():
     pool = FakePool({"FROM trades": {"daily_pnl": -100}, "FROM capital_fence": {"total": 5000}})
     assert run(CircuitBreakerManager(pool).check_daily_drawdown()) is True
+
+
+def test_queries_match_postgres_schema_columns_and_enums():
+    seen = []
+    pool = FakePool({
+        "FROM trades": {"daily_pnl": 0},
+        "FROM capital_fence": {"total": 5000},
+        "raw_payload->>'vix'": {"vix": 18.0},
+    })
+    orig_row = pool.fetchrow
+
+    async def spy_row(query, *args):
+        seen.append(query)
+        return await orig_row(query, *args)
+
+    async def spy_fetch(query, *args):
+        seen.append(query)
+        return []
+
+    pool.fetchrow = spy_row
+    pool.fetch = spy_fetch
+
+    cb = CircuitBreakerManager(pool)
+    run(cb.check_daily_drawdown())
+    run(cb.check_vix_spike())
+    run(cb.get_active_breakers())
+    run(cb.get_active_breakers("RAIJIN"))
+
+    joined = "\n".join(seen)
+    assert "status = 'CLOSED'" not in joined
+    assert "CLOSED_PROFIT" in joined
+    assert "received_ts" not in joined
+    assert "received_at" in joined
+    assert "triggered_at" not in joined
+    assert "created_at" in joined

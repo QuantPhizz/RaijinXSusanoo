@@ -10,6 +10,7 @@
 # =============================================================================
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -194,14 +195,14 @@ class SignalResponse(BaseModel):
 def validate_webhook_secret(secret: str):
     if not WEBHOOK_SECRET:
         raise HTTPException(500, "WEBHOOK_SECRET not configured on server")
-    if secret != WEBHOOK_SECRET:
+    if not hmac.compare_digest(secret, WEBHOOK_SECRET):
         raise HTTPException(401, "Invalid webhook secret")
 
 
 def validate_api_key(x_api_key: str):
     if not API_KEY:
         raise HTTPException(500, "API_KEY not configured on server")
-    if x_api_key != API_KEY:
+    if not hmac.compare_digest(x_api_key, API_KEY):
         raise HTTPException(401, "Invalid API key")
 
 
@@ -220,6 +221,7 @@ async def db_insert_signal(pool: asyncpg.Pool, payload: WebhookPayload) -> tuple
     Returns (signal_id, was_duplicate).
     """
     raw = payload.model_dump()
+    raw.pop("secret", None)
     raw["timestamp"] = raw["timestamp"].isoformat()
 
     dedup_key = compute_dedup_key(
@@ -470,9 +472,17 @@ async def resume_system(system: str, x_api_key: str = Header(...)):
             UPDATE circuit_breaker_events
             SET resolved_at = NOW(),
                 notes = 'Manually resumed via /resume endpoint'
-            WHERE system = $1
-              AND breaker_type = 'MANUAL_HALT'
+            WHERE breaker_type = 'MANUAL_HALT'
               AND resolved_at IS NULL
+              AND (
+                  system = $1
+                  OR (
+                      system IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM capital_fence WHERE is_frozen = TRUE
+                      )
+                  )
+              )
             """,
             system,
         )

@@ -80,6 +80,7 @@ class CapitalFence:
           2. amount <= capital_available for the system
           3. Combined unrealized drawdown < 6% (SUSANOO freeze threshold)
         """
+        system = system.upper()
         alloc = await self.get_allocation(system)
 
         if alloc["is_frozen"]:

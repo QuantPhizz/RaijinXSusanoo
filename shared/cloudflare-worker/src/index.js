@@ -28,7 +28,10 @@ async function handleWebhook(request, env) {
     return jsonResponse({ error: "Invalid JSON" }, 400);
   }
 
-  if (!payload.secret || payload.secret !== env.WEBHOOK_SECRET) {
+  if (!env.WEBHOOK_SECRET) {
+    return jsonResponse({ error: "Server auth not configured" }, 500);
+  }
+  if (!payload || typeof payload !== "object" || !payload.secret || payload.secret !== env.WEBHOOK_SECRET) {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
 
@@ -49,12 +52,14 @@ async function handleWebhook(request, env) {
     return jsonResponse({ error: "Invalid direction — must be BUY or SELL" }, 422);
   }
 
+  const { secret: _redactedSecret, ...sanitizedPayload } = payload;
+
   let d1Id = null;
   try {
     const result = await env.DB.prepare(
       `INSERT INTO signal_log (system, ticker, direction, price, raw_payload)
        VALUES (?, ?, ?, ?, ?)`
-    ).bind(system, payload.ticker, direction, payload.price, JSON.stringify(payload)).run();
+    ).bind(system, payload.ticker, direction, payload.price, JSON.stringify(sanitizedPayload)).run();
     d1Id = result.meta?.last_row_id ?? null;
   } catch (e) {
     console.error("D1 write failed (non-fatal):", e.message);

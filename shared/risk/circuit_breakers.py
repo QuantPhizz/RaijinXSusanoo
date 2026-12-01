@@ -87,7 +87,11 @@ class CircuitBreakerManager:
             FROM trades
             WHERE (exit_ts AT TIME ZONE 'America/New_York')::date
                   = (NOW() AT TIME ZONE 'America/New_York')::date
-              AND status = 'CLOSED'
+              AND status IN (
+                  'CLOSED_PROFIT', 'CLOSED_STOP', 'CLOSED_TIME_STOP',
+                  'CLOSED_WEEKEND', 'CLOSED_EARNINGS', 'CLOSED_CIRCUIT',
+                  'CLOSED_MANUAL', 'EXPIRED'
+              )
             """
         )
         daily_pnl = float(row["daily_pnl"]) if row else 0.0
@@ -165,7 +169,7 @@ class CircuitBreakerManager:
             SELECT (raw_payload->>'vix')::float AS vix
             FROM signals
             WHERE raw_payload->>'vix' IS NOT NULL
-            ORDER BY received_ts DESC
+            ORDER BY received_at DESC
             LIMIT 1
             """
         )
@@ -264,7 +268,7 @@ class CircuitBreakerManager:
                 SELECT * FROM circuit_breaker_events
                 WHERE resolved_at IS NULL
                   AND (system = $1 OR system IS NULL)
-                ORDER BY triggered_at DESC
+                ORDER BY created_at DESC
                 """,
                 system,
             )
@@ -273,7 +277,7 @@ class CircuitBreakerManager:
                 """
                 SELECT * FROM circuit_breaker_events
                 WHERE resolved_at IS NULL
-                ORDER BY triggered_at DESC
+                ORDER BY created_at DESC
                 """
             )
         return [dict(r) for r in rows]

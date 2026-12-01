@@ -38,9 +38,6 @@ if long_sig
 if short_sig
     strategy.entry("Short", strategy.short, alert_message=short_msg)
 
-alertcondition(long_sig, title="RAIJIN BUY")
-alertcondition(short_sig, title="RAIJIN SELL")
-
 plot(fast_ma, "Fast MA", color=color.new(color.blue, 0), linewidth=1)
 plot(slow_ma, "Slow MA", color=color.new(color.orange, 0), linewidth=1)
 
