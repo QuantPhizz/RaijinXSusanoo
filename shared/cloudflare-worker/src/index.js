@@ -21,17 +21,32 @@ export default {
 };
 
 async function handleWebhook(request, env) {
-  let payload;
-  try {
-    payload = await request.json();
-  } catch (e) {
-    return jsonResponse({ error: "Invalid JSON" }, 400);
-  }
-
   if (!env.WEBHOOK_SECRET) {
     return jsonResponse({ error: "Server auth not configured" }, 500);
   }
-  if (!payload || typeof payload !== "object" || !payload.secret || payload.secret !== env.WEBHOOK_SECRET) {
+  const rawInbound = await request.text();
+  let payload;
+  try {
+    payload = JSON.parse(rawInbound);
+  } catch {
+    return jsonResponse({ error: "Invalid JSON" }, 400);
+  }
+
+  const sigAlg = (request.headers.get("X-Sig-Alg") || "").trim();
+  let authOk = false;
+  if (sigAlg === "v1-hmac-sha256") {
+    const ts = (request.headers.get("X-Timestamp") || "").trim();
+    const nonce = (request.headers.get("X-Nonce") || "").trim();
+    const sig = (request.headers.get("X-Signature-256") || "").trim().toLowerCase();
+    const tsNum = Number(ts);
+    if (Number.isInteger(tsNum) && Math.abs(Math.floor(Date.now() / 1000) - tsNum) <= 300 && sig) {
+      const expected = await hmacSha256(env.WEBHOOK_SECRET, nonce ? `${ts}.${nonce}.${rawInbound}` : `${ts}.${rawInbound}`);
+      authOk = await sha256Equal(sig, expected);
+    }
+  } else if (payload && typeof payload === "object") {
+    authOk = await sha256Equal(payload.secret, env.WEBHOOK_SECRET);
+  }
+  if (!authOk) {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
 
@@ -73,10 +88,20 @@ async function handleWebhook(request, env) {
   let responseBody  = {};
 
   try {
+    const rawForward = JSON.stringify(sanitizedPayload);
+    const ts = String(Math.floor(Date.now() / 1000));
+    const nonce = crypto.randomUUID();
+    const signature = await hmacSha256(env.WEBHOOK_SECRET, `${ts}.${nonce}.${rawForward}`);
     const forwardResp = await fetch(endpoint, {
       method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify(payload),
+      headers: {
+        "Content-Type": "application/json",
+        "X-Signature-256": signature,
+        "X-Timestamp": ts,
+        "X-Nonce": nonce,
+        "X-Sig-Alg": "v1-hmac-sha256",
+      },
+      body: rawForward,
     });
     forwardStatus = forwardResp.status;
     responseBody  = await forwardResp.json().catch(() => ({}));
@@ -109,9 +134,48 @@ async function handleWebhook(request, env) {
   }
 }
 
+async function sha256Equal(a, b) {
+  if (!a || !b) return false;
+  const enc = new TextEncoder();
+  const [left, right] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(a))),
+    crypto.subtle.digest("SHA-256", enc.encode(String(b))),
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(left, right);
+  }
+  const va = new Uint8Array(left);
+  const vb = new Uint8Array(right);
+  let diff = va.length ^ vb.length;
+  for (let i = 0; i < va.length; i++) {
+    diff |= va[i] ^ vb[i];
+  }
+  return diff === 0;
+}
+
+async function hmacSha256(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "no-store",
+    },
   });
 }

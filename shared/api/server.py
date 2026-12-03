@@ -130,7 +130,9 @@ async def startup():
     else:
         dsn = f"postgresql://{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
-    app.state.db = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=5)
+    # Remote databases require TLS. Local sockets stay plaintext so dev Postgres still starts.
+    remote = "localhost" not in dsn.lower() and "127.0.0.1" not in dsn.lower()
+    app.state.db = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=5, ssl=True if remote else None)
     db_host_display = DATABASE_URL.split("@")[-1] if DATABASE_URL else f"{DB_HOST}:{DB_PORT}/{DB_NAME}"
     logger.info(f"DB pool connected → {db_host_display}")
     logger.info(f"IBKR env: {IBKR_ENV}")
@@ -151,7 +153,7 @@ async def shutdown():
 
 class WebhookPayload(BaseModel):
     system:    str
-    secret:    str
+    secret:    str = ""
     ticker:    str
     direction: str
     price:     float
@@ -192,11 +194,50 @@ class SignalResponse(BaseModel):
 # Auth helpers
 # ---------------------------------------------------------------------------
 
-def validate_webhook_secret(secret: str):
+_REPLAY_WINDOW_SEC = 300
+_SEEN_NONCES: dict[str, float] = {}
+
+
+def _claim_replay_key(replay_key: str, now: float) -> bool:
+    """Record a signed request key for the replay window; return False on replay."""
+    expired = [k for k, exp in _SEEN_NONCES.items() if exp <= now]
+    for k in expired:
+        del _SEEN_NONCES[k]
+    if replay_key in _SEEN_NONCES:
+        return False
+    _SEEN_NONCES[replay_key] = now + _REPLAY_WINDOW_SEC + 60
+    return True
+
+
+def webhook_authorized(request: Request, raw: bytes) -> bool:
+    """Accept versioned HMAC headers + replay window/nonce dedup, or legacy body secret during migration."""
     if not WEBHOOK_SECRET:
         raise HTTPException(500, "WEBHOOK_SECRET not configured on server")
-    if not hmac.compare_digest(secret, WEBHOOK_SECRET):
-        raise HTTPException(401, "Invalid webhook secret")
+    if request.headers.get("x-sig-alg") == "v1-hmac-sha256":
+        ts = request.headers.get("x-timestamp", "").strip()
+        nonce = request.headers.get("x-nonce", "").strip()
+        sig = request.headers.get("x-signature-256", "").strip().lower()
+        try:
+            ts_i = int(ts)
+        except ValueError:
+            return False
+        now = time.time()
+        if abs(now - ts_i) > _REPLAY_WINDOW_SEC:
+            return False
+        signed_msg = f"{ts}.{nonce}.".encode() + raw if nonce else f"{ts}.".encode() + raw
+        mac = hmac.new(WEBHOOK_SECRET.encode(), signed_msg, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, mac):
+            return False
+        replay_key = f"{ts}:{nonce or sig}"
+        return _claim_replay_key(replay_key, now)
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    secret = str(body.get("secret") or "")
+    if not secret:
+        return False
+    return hmac.compare_digest(secret, WEBHOOK_SECRET)
 
 
 def validate_api_key(x_api_key: str):
@@ -348,22 +389,29 @@ async def process_signal(pool: asyncpg.Pool, payload: WebhookPayload) -> SignalR
 # Endpoints: Signal ingestion
 # ---------------------------------------------------------------------------
 
-@app.post("/raijin/signal", response_model=SignalResponse, tags=["signals"])
-async def raijin_signal(payload: WebhookPayload):
-    """Receive a RAIJIN webhook signal from the Cloudflare Worker."""
-    validate_webhook_secret(payload.secret)
-    if payload.system != "RAIJIN":
-        raise HTTPException(422, "System mismatch: expected RAIJIN")
+async def _ingest_signed_signal(request: Request, expected_system: str) -> SignalResponse:
+    raw = await request.body()
+    if not webhook_authorized(request, raw):
+        raise HTTPException(401, "Invalid webhook signature")
+    try:
+        payload = WebhookPayload.model_validate_json(raw)
+    except Exception as exc:
+        raise HTTPException(422, "Invalid signal payload") from exc
+    if payload.system != expected_system:
+        raise HTTPException(422, f"System mismatch: expected {expected_system}")
     return await process_signal(app.state.db, payload)
+
+
+@app.post("/raijin/signal", response_model=SignalResponse, tags=["signals"])
+async def raijin_signal(request: Request):
+    """Receive a RAIJIN webhook signal from the Cloudflare Worker."""
+    return await _ingest_signed_signal(request, "RAIJIN")
 
 
 @app.post("/susanoo/signal", response_model=SignalResponse, tags=["signals"])
-async def susanoo_signal(payload: WebhookPayload):
+async def susanoo_signal(request: Request):
     """Receive a SUSANOO webhook signal from the Cloudflare Worker."""
-    validate_webhook_secret(payload.secret)
-    if payload.system != "SUSANOO":
-        raise HTTPException(422, "System mismatch: expected SUSANOO")
-    return await process_signal(app.state.db, payload)
+    return await _ingest_signed_signal(request, "SUSANOO")
 
 
 # ---------------------------------------------------------------------------
